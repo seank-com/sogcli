@@ -65,6 +65,50 @@ type Event struct {
 	Status      string    `json:"status,omitempty"`
 	URL         string    `json:"url,omitempty"`
 	ETag        string    `json:"etag,omitempty"`
+	alarms      []*ical.Component
+}
+
+// Reminder is the readable portion of an iCalendar alarm.
+type Reminder struct {
+	Action  string `json:"action"`
+	Trigger string `json:"trigger"`
+	Related string `json:"related,omitempty"`
+}
+
+// Reminders returns the event's configured alarms without changing them.
+func (e *Event) Reminders() []Reminder {
+	var reminders []Reminder
+	for _, alarm := range e.alarms {
+		var reminder Reminder
+		if action := alarm.Props.Get("ACTION"); action != nil {
+			reminder.Action = action.Value
+		}
+		if trigger := alarm.Props.Get("TRIGGER"); trigger != nil {
+			reminder.Trigger = trigger.Value
+			reminder.Related = trigger.Params.Get("RELATED")
+		}
+		reminders = append(reminders, reminder)
+	}
+	return reminders
+}
+
+// AddEmailReminder adds an alarm for the signed-in calendar account, not an invitation.
+func (c *Client) AddEmailReminder(event *Event, minutes int) error {
+	if minutes <= 0 {
+		return fmt.Errorf("email reminder minutes must be positive")
+	}
+	alarm := ical.NewComponent(ical.CompAlarm)
+	alarm.Props.SetText("ACTION", "EMAIL")
+	trigger := ical.NewProp("TRIGGER")
+	trigger.Value = fmt.Sprintf("-PT%dM", minutes)
+	alarm.Props.Set(trigger)
+	alarm.Props.SetText(ical.PropSummary, event.Summary)
+	alarm.Props.SetText(ical.PropDescription, "Calendar reminder: "+event.Summary)
+	attendee := ical.NewProp(ical.PropAttendee)
+	attendee.Value = "mailto:" + c.email
+	alarm.Props.Add(attendee)
+	event.alarms = append(event.alarms, alarm)
+	return nil
 }
 
 // Calendar represents a calendar.
@@ -184,12 +228,12 @@ func (c *Client) ListEvents(ctx context.Context, calPath string, start, end time
 
 // GetEvent retrieves a single event by UID.
 func (c *Client) GetEvent(ctx context.Context, calPath, uid string) (*Event, error) {
-	// Query for the specific UID
+	// Query for the specific UID, including its nested alarm components.
 	query := &caldav.CalendarQuery{
 		CompRequest: caldav.CalendarCompRequest{
 			Name: "VCALENDAR",
 			Comps: []caldav.CalendarCompRequest{{
-				Name: "VEVENT",
+				Name: "VEVENT", AllProps: true, AllComps: true,
 			}},
 		},
 		CompFilter: caldav.CompFilter{
@@ -460,6 +504,11 @@ func parseICalEvents(cal *ical.Calendar) ([]Event, error) {
 			event.Attendees = append(event.Attendees, attendee)
 		}
 
+		for _, component := range child.Children {
+			if component.Name == ical.CompAlarm {
+				event.alarms = append(event.alarms, component)
+			}
+		}
 		events = append(events, *event)
 	}
 
@@ -526,6 +575,7 @@ func createICalEvent(event *Event) *ical.Calendar {
 	dtstamp.SetDateTime(time.Now().UTC())
 	vevent.Props.Set(dtstamp)
 
+	vevent.Children = append(vevent.Children, event.alarms...)
 	cal.Children = append(cal.Children, vevent)
 	return cal
 }
