@@ -392,6 +392,32 @@ func TestCreateICalEvent(t *testing.T) {
 	}
 }
 
+func TestEventEditPreservesAlarms(t *testing.T) {
+	start := time.Date(2026, 11, 30, 22, 45, 0, 0, time.UTC)
+	original := createICalEvent(&Event{UID: "reminder", Summary: "Before", Start: start, End: start.Add(time.Hour)})
+	email := ical.NewComponent(ical.CompAlarm)
+	email.Props.SetText("ACTION", "EMAIL")
+	email.Props.SetText("TRIGGER", "-PT15M")
+	email.Props.SetText("ATTENDEE", "mailto:example@example.com")
+	display := ical.NewComponent(ical.CompAlarm)
+	display.Props.SetText("ACTION", "DISPLAY")
+	display.Props.SetText("TRIGGER", "-PT5M")
+	original.Children[0].Children = append(original.Children[0].Children, email, display)
+
+	event, err := parseICalEvent(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.Summary = "After"
+	updated := createICalEvent(event).Children[0]
+	if updated.Props.Get(ical.PropSummary).Value != "After" {
+		t.Fatal("summary was not updated")
+	}
+	if len(updated.Children) != 2 || updated.Children[0] != email || updated.Children[1] != display {
+		t.Fatal("existing email and display alarms were not preserved")
+	}
+}
+
 func TestCalendar_String(t *testing.T) {
 	cal := Calendar{
 		Path:        "/calendars/user/default",

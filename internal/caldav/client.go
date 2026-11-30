@@ -65,6 +65,7 @@ type Event struct {
 	Status      string    `json:"status,omitempty"`
 	URL         string    `json:"url,omitempty"`
 	ETag        string    `json:"etag,omitempty"`
+	alarms      []*ical.Component
 }
 
 // Calendar represents a calendar.
@@ -184,12 +185,12 @@ func (c *Client) ListEvents(ctx context.Context, calPath string, start, end time
 
 // GetEvent retrieves a single event by UID.
 func (c *Client) GetEvent(ctx context.Context, calPath, uid string) (*Event, error) {
-	// Query for the specific UID
+	// Query for the specific UID, including its nested alarm components.
 	query := &caldav.CalendarQuery{
 		CompRequest: caldav.CalendarCompRequest{
 			Name: "VCALENDAR",
 			Comps: []caldav.CalendarCompRequest{{
-				Name: "VEVENT",
+				Name: "VEVENT", AllProps: true, AllComps: true,
 			}},
 		},
 		CompFilter: caldav.CompFilter{
@@ -460,6 +461,11 @@ func parseICalEvents(cal *ical.Calendar) ([]Event, error) {
 			event.Attendees = append(event.Attendees, attendee)
 		}
 
+		for _, component := range child.Children {
+			if component.Name == ical.CompAlarm {
+				event.alarms = append(event.alarms, component)
+			}
+		}
 		events = append(events, *event)
 	}
 
@@ -526,6 +532,7 @@ func createICalEvent(event *Event) *ical.Calendar {
 	dtstamp.SetDateTime(time.Now().UTC())
 	vevent.Props.Set(dtstamp)
 
+	vevent.Children = append(vevent.Children, event.alarms...)
 	cal.Children = append(cal.Children, vevent)
 	return cal
 }
