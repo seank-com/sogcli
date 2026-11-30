@@ -210,7 +210,7 @@ type CalCreateCmd struct {
 	Description          string   `help:"Event description"`
 	Calendar             string   `help:"Calendar path (default: primary)"`
 	Attendees            []string `help:"Attendee email addresses"`
-	EmailReminderMinutes *int     `help:"Email the selected account this many minutes before the event (server support required)"`
+	EmailReminderMinutes *int     `help:"Email the selected account this many minutes before the event (e.g., --email-reminder-minutes=5; server support required)"`
 }
 
 // Run executes the cal create command.
