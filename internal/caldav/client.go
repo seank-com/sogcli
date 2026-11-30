@@ -68,6 +68,49 @@ type Event struct {
 	alarms      []*ical.Component
 }
 
+// Reminder is the readable portion of an iCalendar alarm.
+type Reminder struct {
+	Action  string `json:"action"`
+	Trigger string `json:"trigger"`
+	Related string `json:"related,omitempty"`
+}
+
+// Reminders returns the event's configured alarms without changing them.
+func (e *Event) Reminders() []Reminder {
+	var reminders []Reminder
+	for _, alarm := range e.alarms {
+		var reminder Reminder
+		if action := alarm.Props.Get("ACTION"); action != nil {
+			reminder.Action = action.Value
+		}
+		if trigger := alarm.Props.Get("TRIGGER"); trigger != nil {
+			reminder.Trigger = trigger.Value
+			reminder.Related = trigger.Params.Get("RELATED")
+		}
+		reminders = append(reminders, reminder)
+	}
+	return reminders
+}
+
+// AddEmailReminder adds an alarm for the signed-in calendar account, not an invitation.
+func (c *Client) AddEmailReminder(event *Event, minutes int) error {
+	if minutes <= 0 {
+		return fmt.Errorf("email reminder minutes must be positive")
+	}
+	alarm := ical.NewComponent(ical.CompAlarm)
+	alarm.Props.SetText("ACTION", "EMAIL")
+	trigger := ical.NewProp("TRIGGER")
+	trigger.Value = fmt.Sprintf("-PT%dM", minutes)
+	alarm.Props.Set(trigger)
+	alarm.Props.SetText(ical.PropSummary, event.Summary)
+	alarm.Props.SetText(ical.PropDescription, "Calendar reminder: "+event.Summary)
+	attendee := ical.NewProp(ical.PropAttendee)
+	attendee.Value = "mailto:" + c.email
+	alarm.Props.Add(attendee)
+	event.alarms = append(event.alarms, alarm)
+	return nil
+}
+
 // Calendar represents a calendar.
 type Calendar struct {
 	Path        string `json:"path"`

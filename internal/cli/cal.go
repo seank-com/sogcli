@@ -202,14 +202,15 @@ func (c *CalSearchCmd) Run(root *Root) error {
 
 // CalCreateCmd creates an event.
 type CalCreateCmd struct {
-	Title       string   `arg:"" help:"Event title"`
-	Start       string   `help:"Start time (YYYY-MM-DDTHH:MM or YYYY-MM-DD for all-day)" required:""`
-	End         string   `help:"End time (YYYY-MM-DDTHH:MM or YYYY-MM-DD for all-day)"`
-	Duration    string   `help:"Duration (e.g., 1h, 30m) - alternative to --end"`
-	Location    string   `help:"Event location"`
-	Description string   `help:"Event description"`
-	Calendar    string   `help:"Calendar path (default: primary)"`
-	Attendees   []string `help:"Attendee email addresses"`
+	Title                string   `arg:"" help:"Event title"`
+	Start                string   `help:"Start time (YYYY-MM-DDTHH:MM or YYYY-MM-DD for all-day)" required:""`
+	End                  string   `help:"End time (YYYY-MM-DDTHH:MM or YYYY-MM-DD for all-day)"`
+	Duration             string   `help:"Duration (e.g., 1h, 30m) - alternative to --end"`
+	Location             string   `help:"Event location"`
+	Description          string   `help:"Event description"`
+	Calendar             string   `help:"Calendar path (default: primary)"`
+	Attendees            []string `help:"Attendee email addresses"`
+	EmailReminderMinutes *int     `help:"Email the selected account this many minutes before the event (server support required)"`
 }
 
 // Run executes the cal create command.
@@ -259,6 +260,11 @@ func (c *CalCreateCmd) Run(root *Root) error {
 	}
 
 	ctx := context.Background()
+	if c.EmailReminderMinutes != nil {
+		if err := client.AddEmailReminder(event, *c.EmailReminderMinutes); err != nil {
+			return fmt.Errorf("invalid --email-reminder-minutes: %w", err)
+		}
+	}
 	if err := client.CreateEvent(ctx, calPath, event); err != nil {
 		return fmt.Errorf("failed to create event: %w", err)
 	}
@@ -492,14 +498,15 @@ func outputEventsJSON(events []caldav.Event) error {
 	encoder := json.NewEncoder(os.Stdout)
 	for _, e := range events {
 		row := struct {
-			UID      string `json:"uid"`
-			Summary  string `json:"summary"`
-			Start    string `json:"start"`
-			End      string `json:"end"`
-			Location string `json:"location"`
-			AllDay   bool   `json:"all_day"`
-			Status   string `json:"status,omitempty"`
-		}{e.UID, e.Summary, e.Start.Format(time.RFC3339), e.End.Format(time.RFC3339), e.Location, e.AllDay, e.Status}
+			UID       string            `json:"uid"`
+			Summary   string            `json:"summary"`
+			Start     string            `json:"start"`
+			End       string            `json:"end"`
+			Location  string            `json:"location"`
+			AllDay    bool              `json:"all_day"`
+			Status    string            `json:"status,omitempty"`
+			Reminders []caldav.Reminder `json:"reminders,omitempty"`
+		}{e.UID, e.Summary, e.Start.Format(time.RFC3339), e.End.Format(time.RFC3339), e.Location, e.AllDay, e.Status, e.Reminders()}
 		if err := encoder.Encode(row); err != nil {
 			return err
 		}
@@ -564,6 +571,13 @@ func outputEventDetail(event *caldav.Event) error {
 	}
 	if event.Status != "" {
 		fmt.Printf("Status:      %s\n", event.Status)
+	}
+	for _, reminder := range event.Reminders() {
+		fmt.Printf("Reminder:    %s %s", reminder.Action, reminder.Trigger)
+		if reminder.Related != "" {
+			fmt.Printf(" (relative to %s)", reminder.Related)
+		}
+		fmt.Println()
 	}
 	return nil
 }
