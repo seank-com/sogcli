@@ -593,8 +593,8 @@ func TestUpdateByUIDPreservesRecurringSeries(t *testing.T) {
 	event, err := client.GetEvent(ctx, "/calendar/", "series@example.invalid")
 	require.NoError(t, err)
 	assert.Equal(t, "Room", event.Location)
-	event.Location = "Online"
-	require.NoError(t, client.UpdateEvent(ctx, "/calendar/", event))
+	online := "Online"
+	require.NoError(t, client.UpdateEvent(ctx, "/calendar/", event, EventChanges{Location: &online}))
 
 	updated, err := ical.NewDecoder(strings.NewReader(stored)).Decode()
 	require.NoError(t, err)
@@ -689,9 +689,9 @@ END:VCALENDAR
 	require.NoError(t, err)
 	event, err := client.GetEvent(context.Background(), "/calendar/", "plain@example.invalid")
 	require.NoError(t, err)
-	event.Summary = "After"
-	event.Location = "Zoom"
-	require.NoError(t, client.UpdateEvent(context.Background(), "/calendar/", event))
+	title := "After"
+	location := "Zoom"
+	require.NoError(t, client.UpdateEvent(context.Background(), "/calendar/", event, EventChanges{Summary: &title, Location: &location}))
 
 	updated, err := ical.NewDecoder(strings.NewReader(stored)).Decode()
 	require.NoError(t, err)
@@ -702,6 +702,74 @@ END:VCALENDAR
 	assert.Equal(t, "Keep me", master.Props.Get(ical.PropDescription).Value)
 	require.Len(t, master.Children, 1)
 	assert.Equal(t, "DISPLAY", master.Children[0].Props.Get("ACTION").Value)
+}
+
+func TestExplicitMaskPreservesUnrequestedTimes(t *testing.T) {
+	unparsed := `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//sogcli-fixture//EN
+BEGIN:VEVENT
+UID:mask@example.invalid
+DTSTAMP:20260101T000000Z
+SUMMARY:Standup
+LOCATION:Room
+DTSTART;TZID=Not/AZone:20260105T100000
+DURATION:PT1H
+END:VEVENT
+END:VCALENDAR
+`
+	cal, err := ical.NewDecoder(strings.NewReader(unparsed)).Decode()
+	require.NoError(t, err)
+	master, err := seriesMaster(cal, "mask@example.invalid")
+	require.NoError(t, err)
+	event := parseEventComponent(master)
+	event.source = cal
+	event.master = master
+	require.True(t, event.Start.IsZero(), "unparsable start must not become a guessed time")
+
+	location := "Online"
+	require.True(t, patchSeriesMaster(&event, EventChanges{Location: &location}))
+	assert.Equal(t, "Online", master.Props.Get(ical.PropLocation).Value)
+	assert.Equal(t, "20260105T100000", master.Props.Get(ical.PropDateTimeStart).Value)
+	assert.Equal(t, "Not/AZone", master.Props.Get(ical.PropDateTimeStart).Params.Get(ical.PropTimezoneID))
+	assert.Equal(t, "PT1H", master.Props.Get(ical.PropDuration).Value)
+	assert.Nil(t, master.Props.Get(ical.PropDateTimeEnd))
+	durationEnd := time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC)
+	require.True(t, patchSeriesMaster(&event, EventChanges{End: &durationEnd}))
+	assert.Equal(t, "20260105T100000", master.Props.Get(ical.PropDateTimeStart).Value)
+	assert.Nil(t, master.Props.Get(ical.PropDuration))
+	durationWrote := master.Props.Get(ical.PropDateTimeEnd)
+	require.NotNil(t, durationWrote)
+	durationParsed, err := durationWrote.DateTime(time.UTC)
+	require.NoError(t, err)
+	assert.True(t, durationParsed.Equal(durationEnd))
+
+	open := `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//sogcli-fixture//EN
+BEGIN:VEVENT
+UID:open@example.invalid
+DTSTAMP:20260101T000000Z
+SUMMARY:Open
+DTSTART:20260115T100000Z
+END:VEVENT
+END:VCALENDAR
+`
+	openCal, err := ical.NewDecoder(strings.NewReader(open)).Decode()
+	require.NoError(t, err)
+	openMaster, err := seriesMaster(openCal, "open@example.invalid")
+	require.NoError(t, err)
+	openEvent := parseEventComponent(openMaster)
+	openEvent.master = openMaster
+	end := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
+	require.True(t, patchSeriesMaster(&openEvent, EventChanges{End: &end}))
+	assert.Equal(t, "20260115T100000Z", openMaster.Props.Get(ical.PropDateTimeStart).Value)
+	assert.Nil(t, openMaster.Props.Get(ical.PropDuration))
+	wrote := openMaster.Props.Get(ical.PropDateTimeEnd)
+	require.NotNil(t, wrote)
+	parsed, err := wrote.DateTime(time.UTC)
+	require.NoError(t, err)
+	assert.True(t, parsed.Equal(end))
 }
 
 func expandWeeklyFixture(raw, request string) (string, error) {

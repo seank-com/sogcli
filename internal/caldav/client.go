@@ -71,6 +71,16 @@ type Event struct {
 	master      *ical.Component
 }
 
+// EventChanges is the explicit field mask for an update. A nil field was not requested.
+type EventChanges struct {
+	Summary     *string
+	Description *string
+	Location    *string
+	Start       *time.Time
+	AllDay      *bool
+	End         *time.Time
+}
+
 // Reminder is the readable portion of an iCalendar alarm.
 type Reminder struct {
 	Action  string `json:"action"`
@@ -289,11 +299,11 @@ func (c *Client) CreateEvent(ctx context.Context, calPath string, event *Event) 
 // A fetched event keeps its recurrence rule, exceptions, alarms, time zone,
 // and unrelated calendar data. An event built locally is still written as a
 // single appointment. This does not edit one occurrence.
-func (c *Client) UpdateEvent(ctx context.Context, calPath string, event *Event) error {
+func (c *Client) UpdateEvent(ctx context.Context, calPath string, event *Event, changes EventChanges) error {
 	var cal *ical.Calendar
 	path := calPath + "/" + event.UID + ".ics"
 	if event.source != nil && event.master != nil {
-		if !patchSeriesMaster(event) {
+		if !patchSeriesMaster(event, changes) {
 			return nil
 		}
 		cal = event.source
@@ -546,17 +556,6 @@ func setTextIfChanged(comp *ical.Component, name, value string) bool {
 	return true
 }
 
-func sameComponentTime(prop *ical.Prop, value time.Time, allDay bool) bool {
-	if prop == nil {
-		return value.IsZero()
-	}
-	parsed, err := prop.DateTime(time.Local)
-	if err != nil || !parsed.Equal(value) {
-		return false
-	}
-	return (prop.Params.Get(ical.ParamValue) == "DATE") == allDay
-}
-
 func setComponentTime(comp *ical.Component, name string, value time.Time, allDay bool) {
 	prop := comp.Props.Get(name)
 	if prop == nil {
@@ -578,29 +577,34 @@ func setComponentTime(comp *ical.Component, name string, value time.Time, allDay
 	comp.Props.Set(prop)
 }
 
-// patchSeriesMaster copies fields the caller changed onto the master only.
-func patchSeriesMaster(event *Event) bool {
+// patchSeriesMaster writes only fields named by the command mask.
+// Unrequested timestamps and DURATION stay as stored, even when parsing them failed.
+func patchSeriesMaster(event *Event, changes EventChanges) bool {
 	master := event.master
 	changed := false
-	changed = setTextIfChanged(master, ical.PropSummary, event.Summary) || changed
-	changed = setTextIfChanged(master, ical.PropDescription, event.Description) || changed
-	changed = setTextIfChanged(master, ical.PropLocation, event.Location) || changed
-	if !sameComponentTime(master.Props.Get(ical.PropDateTimeStart), event.Start, event.AllDay) {
-		setComponentTime(master, ical.PropDateTimeStart, event.Start, event.AllDay)
+	if changes.Summary != nil {
+		changed = setTextIfChanged(master, ical.PropSummary, *changes.Summary) || changed
+	}
+	if changes.Description != nil {
+		changed = setTextIfChanged(master, ical.PropDescription, *changes.Description) || changed
+	}
+	if changes.Location != nil {
+		changed = setTextIfChanged(master, ical.PropLocation, *changes.Location) || changed
+	}
+	allDay := event.AllDay
+	if changes.AllDay != nil {
+		allDay = *changes.AllDay
+	}
+	if changes.Start != nil {
+		setComponentTime(master, ical.PropDateTimeStart, *changes.Start, allDay)
 		changed = true
 	}
-	if endProp := master.Props.Get(ical.PropDateTimeEnd); endProp != nil {
-		if !sameComponentTime(endProp, event.End, event.AllDay) {
-			setComponentTime(master, ical.PropDateTimeEnd, event.End, event.AllDay)
-			changed = true
-		}
-	} else if durProp := master.Props.Get(ical.PropDuration); durProp != nil && !event.End.IsZero() {
-		dur, err := durProp.Duration()
-		if err != nil || event.Start.IsZero() || !event.Start.Add(dur).Equal(event.End) {
-			setComponentTime(master, ical.PropDateTimeEnd, event.End, event.AllDay)
+	if changes.End != nil {
+		setComponentTime(master, ical.PropDateTimeEnd, *changes.End, allDay)
+		if master.Props.Get(ical.PropDuration) != nil {
 			master.Props.Del(ical.PropDuration)
-			changed = true
 		}
+		changed = true
 	}
 	if changed {
 		stamp := ical.NewProp(ical.PropDateTimeStamp)
