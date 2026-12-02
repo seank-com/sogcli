@@ -303,12 +303,24 @@ func (c *Client) UpdateEvent(ctx context.Context, calPath string, event *Event, 
 	var cal *ical.Calendar
 	path := calPath + "/" + event.UID + ".ics"
 	if event.source != nil && event.master != nil {
-		if !patchSeriesMaster(event, changes) {
-			return nil
+		if event.objectPath == "" {
+			return fmt.Errorf("event resource path not found: %s", event.UID)
 		}
-		cal = event.source
-		if event.objectPath != "" {
-			path = event.objectPath
+		path = event.objectPath
+		// A calendar-query REPORT may return a projection, not the full resource.
+		object, err := c.client.GetCalendarObject(ctx, path)
+		if err != nil {
+			return fmt.Errorf("failed to fetch full event resource: %w", err)
+		}
+		cal = object.Data
+		master, err := seriesMaster(cal, event.UID)
+		if err != nil {
+			return err
+		}
+		current := parseEventComponent(master)
+		current.master = master
+		if !patchSeriesMaster(&current, changes) {
+			return nil
 		}
 	} else {
 		cal = createICalEvent(event)

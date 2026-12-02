@@ -547,6 +547,13 @@ func TestUpdateByUIDPreservesRecurringSeries(t *testing.T) {
 	stored := recurringSeriesICS
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
+		case http.MethodGet:
+			if r.URL.Path != "/calendar/series.ics" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/calendar")
+			fmt.Fprint(w, stored)
 		case http.MethodPut:
 			if r.URL.Path != "/calendar/series.ics" {
 				http.NotFound(w, r)
@@ -565,7 +572,7 @@ func TestUpdateByUIDPreservesRecurringSeries(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			data := stored
+			data := strings.ReplaceAll(stored, "PRODID:-//sogcli-fixture//EN", "")
 			if strings.Contains(string(body), "expand") {
 				expanded, err := expandWeeklyFixture(stored, string(body))
 				if err != nil {
@@ -663,6 +670,9 @@ END:VCALENDAR
 `
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "text/calendar")
+			fmt.Fprint(w, stored)
 		case http.MethodPut:
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
