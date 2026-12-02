@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -501,4 +502,374 @@ func TestConfig_Fields(t *testing.T) {
 	assert.Equal(t, "https://caldav.example.com/", cfg.URL)
 	assert.Equal(t, "user@example.com", cfg.Email)
 	assert.Equal(t, "secret", cfg.Password)
+}
+
+const recurringSeriesICS = `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//sogcli-fixture//EN
+BEGIN:VTIMEZONE
+TZID:America/Los_Angeles
+BEGIN:STANDARD
+DTSTART:19701101T020000
+TZOFFSETFROM:-0700
+TZOFFSETTO:-0800
+END:STANDARD
+END:VTIMEZONE
+BEGIN:VEVENT
+UID:series@example.invalid
+DTSTAMP:20260101T000000Z
+SUMMARY:Standup
+LOCATION:Room
+CATEGORIES:work
+DTSTART;TZID=America/Los_Angeles:20260105T100000
+DTEND;TZID=America/Los_Angeles:20260105T110000
+RRULE:FREQ=WEEKLY
+EXDATE;TZID=America/Los_Angeles:20260112T100000
+BEGIN:VALARM
+ACTION:EMAIL
+TRIGGER:-PT15M
+ATTENDEE:mailto:owner@example.invalid
+END:VALARM
+END:VEVENT
+BEGIN:VEVENT
+UID:series@example.invalid
+DTSTAMP:20260101T000000Z
+RECURRENCE-ID;TZID=America/Los_Angeles:20260119T100000
+SUMMARY:Standup
+LOCATION:Offsite
+DTSTART;TZID=America/Los_Angeles:20260119T120000
+DTEND;TZID=America/Los_Angeles:20260119T130000
+END:VEVENT
+END:VCALENDAR
+`
+
+func TestUpdateByUIDPreservesRecurringSeries(t *testing.T) {
+	stored := recurringSeriesICS
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			if r.URL.Path != "/calendar/series.ics" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/calendar")
+			fmt.Fprint(w, stored)
+		case http.MethodPut:
+			if r.URL.Path != "/calendar/series.ics" {
+				http.NotFound(w, r)
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			stored = string(body)
+			w.WriteHeader(http.StatusNoContent)
+		case "REPORT":
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			data := strings.ReplaceAll(stored, "PRODID:-//sogcli-fixture//EN", "")
+			if strings.Contains(string(body), "expand") {
+				expanded, err := expandWeeklyFixture(stored, string(body))
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				data = expanded
+			}
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+<d:response><d:href>/calendar/series.ics</d:href><d:propstat><d:prop>
+<d:getetag>"series"</d:getetag><c:calendar-data><![CDATA[%s]]></c:calendar-data>
+</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, data)
+		default:
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	client, err := Connect(Config{URL: server.URL})
+	require.NoError(t, err)
+	ctx := context.Background()
+	event, err := client.GetEvent(ctx, "/calendar/", "series@example.invalid")
+	require.NoError(t, err)
+	assert.Equal(t, "Room", event.Location)
+	online := "Online"
+	require.NoError(t, client.UpdateEvent(ctx, "/calendar/", event, EventChanges{Location: &online}))
+
+	updated, err := ical.NewDecoder(strings.NewReader(stored)).Decode()
+	require.NoError(t, err)
+	master, err := seriesMaster(updated, "series@example.invalid")
+	require.NoError(t, err)
+	assert.Equal(t, "Online", master.Props.Get(ical.PropLocation).Value)
+	assert.Equal(t, "FREQ=WEEKLY", master.Props.Get(ical.PropRecurrenceRule).Value)
+	assert.Equal(t, "20260112T100000", master.Props.Get("EXDATE").Value)
+	assert.Equal(t, "America/Los_Angeles", master.Props.Get(ical.PropDateTimeStart).Params.Get(ical.PropTimezoneID))
+	assert.Equal(t, "work", master.Props.Get("CATEGORIES").Value)
+	require.Len(t, master.Children, 1)
+	assert.Equal(t, "EMAIL", master.Children[0].Props.Get("ACTION").Value)
+	var exception *ical.Component
+	var timezone bool
+	for _, child := range updated.Children {
+		if child.Name == ical.CompTimezone {
+			timezone = child.Props.Get(ical.PropTimezoneID).Value == "America/Los_Angeles"
+		}
+		if child.Name == ical.CompEvent && child.Props.Get(ical.PropRecurrenceID) != nil {
+			exception = child
+		}
+	}
+	assert.True(t, timezone, "timezone component was not preserved")
+	require.NotNil(t, exception)
+	assert.Equal(t, "Offsite", exception.Props.Get(ical.PropLocation).Value)
+	assert.Equal(t, "20260119T120000", exception.Props.Get(ical.PropDateTimeStart).Value)
+
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	require.NoError(t, err)
+	events, err := client.ListEvents(ctx, "/calendar/", time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 3, 0, 0, 0, 0, time.UTC))
+	require.NoError(t, err)
+	want := []struct {
+		start    time.Time
+		location string
+	}{
+		{time.Date(2026, 1, 5, 10, 0, 0, 0, loc), "Online"},
+		{time.Date(2026, 1, 19, 12, 0, 0, 0, loc), "Offsite"},
+		{time.Date(2026, 1, 26, 10, 0, 0, 0, loc), "Online"},
+		{time.Date(2026, 2, 2, 10, 0, 0, 0, loc), "Online"},
+	}
+	require.Len(t, events, len(want))
+	for i, item := range want {
+		assert.True(t, item.start.Equal(events[i].Start), "occurrence %d start = %s, want %s", i, events[i].Start, item.start)
+		assert.Equal(t, item.location, events[i].Location)
+	}
+}
+
+func TestUpdateByUIDPreservesOrdinaryEvent(t *testing.T) {
+	stored := `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//sogcli-fixture//EN
+BEGIN:VEVENT
+UID:plain@example.invalid
+DTSTAMP:20260101T000000Z
+SUMMARY:Before
+DESCRIPTION:Keep me
+LOCATION:Room
+DTSTART:20260115T100000Z
+DTEND:20260115T110000Z
+BEGIN:VALARM
+ACTION:DISPLAY
+TRIGGER:-PT5M
+END:VALARM
+END:VEVENT
+END:VCALENDAR
+`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "text/calendar")
+			fmt.Fprint(w, stored)
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			stored = string(body)
+			w.WriteHeader(http.StatusNoContent)
+		case "REPORT":
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+<d:response><d:href>/calendar/plain.ics</d:href><d:propstat><d:prop>
+<d:getetag>"plain"</d:getetag><c:calendar-data><![CDATA[%s]]></c:calendar-data>
+</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, stored)
+		default:
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	client, err := Connect(Config{URL: server.URL})
+	require.NoError(t, err)
+	event, err := client.GetEvent(context.Background(), "/calendar/", "plain@example.invalid")
+	require.NoError(t, err)
+	title := "After"
+	location := "Zoom"
+	require.NoError(t, client.UpdateEvent(context.Background(), "/calendar/", event, EventChanges{Summary: &title, Location: &location}))
+
+	updated, err := ical.NewDecoder(strings.NewReader(stored)).Decode()
+	require.NoError(t, err)
+	master, err := seriesMaster(updated, "plain@example.invalid")
+	require.NoError(t, err)
+	assert.Equal(t, "After", master.Props.Get(ical.PropSummary).Value)
+	assert.Equal(t, "Zoom", master.Props.Get(ical.PropLocation).Value)
+	assert.Equal(t, "Keep me", master.Props.Get(ical.PropDescription).Value)
+	require.Len(t, master.Children, 1)
+	assert.Equal(t, "DISPLAY", master.Children[0].Props.Get("ACTION").Value)
+}
+
+func TestExplicitMaskPreservesUnrequestedTimes(t *testing.T) {
+	unparsed := `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//sogcli-fixture//EN
+BEGIN:VEVENT
+UID:mask@example.invalid
+DTSTAMP:20260101T000000Z
+SUMMARY:Standup
+LOCATION:Room
+DTSTART;TZID=Not/AZone:20260105T100000
+DURATION:PT1H
+END:VEVENT
+END:VCALENDAR
+`
+	cal, err := ical.NewDecoder(strings.NewReader(unparsed)).Decode()
+	require.NoError(t, err)
+	master, err := seriesMaster(cal, "mask@example.invalid")
+	require.NoError(t, err)
+	event := parseEventComponent(master)
+	event.source = cal
+	event.master = master
+	require.True(t, event.Start.IsZero(), "unparsable start must not become a guessed time")
+
+	location := "Online"
+	require.True(t, patchSeriesMaster(&event, EventChanges{Location: &location}))
+	assert.Equal(t, "Online", master.Props.Get(ical.PropLocation).Value)
+	assert.Equal(t, "20260105T100000", master.Props.Get(ical.PropDateTimeStart).Value)
+	assert.Equal(t, "Not/AZone", master.Props.Get(ical.PropDateTimeStart).Params.Get(ical.PropTimezoneID))
+	assert.Equal(t, "PT1H", master.Props.Get(ical.PropDuration).Value)
+	assert.Nil(t, master.Props.Get(ical.PropDateTimeEnd))
+	durationEnd := time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC)
+	require.True(t, patchSeriesMaster(&event, EventChanges{End: &durationEnd}))
+	assert.Equal(t, "20260105T100000", master.Props.Get(ical.PropDateTimeStart).Value)
+	assert.Nil(t, master.Props.Get(ical.PropDuration))
+	durationWrote := master.Props.Get(ical.PropDateTimeEnd)
+	require.NotNil(t, durationWrote)
+	durationParsed, err := durationWrote.DateTime(time.UTC)
+	require.NoError(t, err)
+	assert.True(t, durationParsed.Equal(durationEnd))
+
+	open := `BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//sogcli-fixture//EN
+BEGIN:VEVENT
+UID:open@example.invalid
+DTSTAMP:20260101T000000Z
+SUMMARY:Open
+DTSTART:20260115T100000Z
+END:VEVENT
+END:VCALENDAR
+`
+	openCal, err := ical.NewDecoder(strings.NewReader(open)).Decode()
+	require.NoError(t, err)
+	openMaster, err := seriesMaster(openCal, "open@example.invalid")
+	require.NoError(t, err)
+	openEvent := parseEventComponent(openMaster)
+	openEvent.master = openMaster
+	end := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
+	require.True(t, patchSeriesMaster(&openEvent, EventChanges{End: &end}))
+	assert.Equal(t, "20260115T100000Z", openMaster.Props.Get(ical.PropDateTimeStart).Value)
+	assert.Nil(t, openMaster.Props.Get(ical.PropDuration))
+	wrote := openMaster.Props.Get(ical.PropDateTimeEnd)
+	require.NotNil(t, wrote)
+	parsed, err := wrote.DateTime(time.UTC)
+	require.NoError(t, err)
+	assert.True(t, parsed.Equal(end))
+}
+
+func expandWeeklyFixture(raw, request string) (string, error) {
+	var query struct {
+		Expand *struct {
+			Start string `xml:"start,attr"`
+			End   string `xml:"end,attr"`
+		} `xml:"prop>calendar-data>expand"`
+	}
+	if err := xml.NewDecoder(strings.NewReader(request)).Decode(&query); err != nil {
+		return "", err
+	}
+	if query.Expand == nil {
+		return "", fmt.Errorf("expand request missing")
+	}
+	rangeStart, err := time.Parse("20060102T150405Z", query.Expand.Start)
+	if err != nil {
+		return "", err
+	}
+	rangeEnd, err := time.Parse("20060102T150405Z", query.Expand.End)
+	if err != nil {
+		return "", err
+	}
+	cal, err := ical.NewDecoder(strings.NewReader(raw)).Decode()
+	if err != nil {
+		return "", err
+	}
+	var master *ical.Component
+	exceptions := map[string]*ical.Component{}
+	for _, child := range cal.Children {
+		if child.Name != ical.CompEvent {
+			continue
+		}
+		if child.Props.Get(ical.PropRecurrenceID) == nil {
+			master = child
+			continue
+		}
+		exceptions[child.Props.Get(ical.PropRecurrenceID).Value] = child
+	}
+	if master == nil {
+		return "", fmt.Errorf("no series master")
+	}
+	rrule := master.Props.Get(ical.PropRecurrenceRule)
+	if rrule == nil || !strings.Contains(rrule.Value, "FREQ=WEEKLY") {
+		return "", fmt.Errorf("series rule was not preserved")
+	}
+	startProp := master.Props.Get(ical.PropDateTimeStart)
+	start, err := startProp.DateTime(time.UTC)
+	if err != nil {
+		return "", err
+	}
+	endProp := master.Props.Get(ical.PropDateTimeEnd)
+	end, err := endProp.DateTime(time.UTC)
+	if err != nil {
+		return "", err
+	}
+	excluded := map[string]bool{}
+	if exdate := master.Props.Get("EXDATE"); exdate != nil {
+		excluded[exdate.Value] = true
+	}
+	var b strings.Builder
+	b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//sogcli-fixture//EN\r\n")
+	for cursor := start; cursor.Before(rangeEnd); cursor = cursor.AddDate(0, 0, 7) {
+		if cursor.Before(rangeStart) {
+			continue
+		}
+		stamp := cursor.Format("20060102T150405")
+		if excluded[stamp] {
+			continue
+		}
+		component := master
+		occurrenceStart, occurrenceEnd := cursor, cursor.Add(end.Sub(start))
+		if exception := exceptions[stamp]; exception != nil {
+			component = exception
+			occurrenceStart, err = exception.Props.Get(ical.PropDateTimeStart).DateTime(time.UTC)
+			if err != nil {
+				return "", err
+			}
+			occurrenceEnd, err = exception.Props.Get(ical.PropDateTimeEnd).DateTime(time.UTC)
+			if err != nil {
+				return "", err
+			}
+		}
+		fmt.Fprintf(&b, "BEGIN:VEVENT\r\nUID:%s\r\nSUMMARY:%s\r\nLOCATION:%s\r\nDTSTART:%s\r\nDTEND:%s\r\nEND:VEVENT\r\n",
+			component.Props.Get(ical.PropUID).Value,
+			component.Props.Get(ical.PropSummary).Value,
+			component.Props.Get(ical.PropLocation).Value,
+			occurrenceStart.UTC().Format("20060102T150405Z"),
+			occurrenceEnd.UTC().Format("20060102T150405Z"))
+	}
+	b.WriteString("END:VCALENDAR\r\n")
+	return b.String(), nil
 }

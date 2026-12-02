@@ -66,6 +66,19 @@ type Event struct {
 	URL         string    `json:"url,omitempty"`
 	ETag        string    `json:"etag,omitempty"`
 	alarms      []*ical.Component
+	source      *ical.Calendar
+	objectPath  string
+	master      *ical.Component
+}
+
+// EventChanges is the explicit field mask for an update. A nil field was not requested.
+type EventChanges struct {
+	Summary     *string
+	Description *string
+	Location    *string
+	Start       *time.Time
+	AllDay      *bool
+	End         *time.Time
 }
 
 // Reminder is the readable portion of an iCalendar alarm.
@@ -257,12 +270,19 @@ func (c *Client) GetEvent(ctx context.Context, calPath, uid string) (*Event, err
 		return nil, fmt.Errorf("event not found: %s", uid)
 	}
 
-	event, err := parseICalEvent(objects[0].Data)
-	if err != nil {
-		return nil, err
+	for i := range objects {
+		master, err := seriesMaster(objects[i].Data, uid)
+		if err != nil {
+			continue
+		}
+		event := parseEventComponent(master)
+		event.ETag = objects[i].ETag
+		event.source = objects[i].Data
+		event.objectPath = objects[i].Path
+		event.master = master
+		return &event, nil
 	}
-	event.ETag = objects[0].ETag
-	return event, nil
+	return nil, fmt.Errorf("series master not found: %s", uid)
 }
 
 // CreateEvent creates a new event.
@@ -275,10 +295,37 @@ func (c *Client) CreateEvent(ctx context.Context, calPath string, event *Event) 
 	return nil
 }
 
-// UpdateEvent updates an existing event.
-func (c *Client) UpdateEvent(ctx context.Context, calPath string, event *Event) error {
-	cal := createICalEvent(event)
-	_, err := c.client.PutCalendarObject(ctx, calPath+"/"+event.UID+".ics", cal)
+// UpdateEvent writes requested field changes onto the series master.
+// A fetched event keeps its recurrence rule, exceptions, alarms, time zone,
+// and unrelated calendar data. An event built locally is still written as a
+// single appointment. This does not edit one occurrence.
+func (c *Client) UpdateEvent(ctx context.Context, calPath string, event *Event, changes EventChanges) error {
+	var cal *ical.Calendar
+	path := calPath + "/" + event.UID + ".ics"
+	if event.source != nil && event.master != nil {
+		if event.objectPath == "" {
+			return fmt.Errorf("event resource path not found: %s", event.UID)
+		}
+		path = event.objectPath
+		// A calendar-query REPORT may return a projection, not the full resource.
+		object, err := c.client.GetCalendarObject(ctx, path)
+		if err != nil {
+			return fmt.Errorf("failed to fetch full event resource: %w", err)
+		}
+		cal = object.Data
+		master, err := seriesMaster(cal, event.UID)
+		if err != nil {
+			return err
+		}
+		current := parseEventComponent(master)
+		current.master = master
+		if !patchSeriesMaster(&current, changes) {
+			return nil
+		}
+	} else {
+		cal = createICalEvent(event)
+	}
+	_, err := c.client.PutCalendarObject(ctx, path, cal)
 	if err != nil {
 		return fmt.Errorf("failed to update event: %w", err)
 	}
@@ -423,6 +470,162 @@ func parseICalEvent(cal *ical.Calendar) (*Event, error) {
 	return &events[0], nil
 }
 
+// seriesMaster is the VEVENT for this UID that has no RECURRENCE-ID.
+func seriesMaster(cal *ical.Calendar, uid string) (*ical.Component, error) {
+	if cal == nil {
+		return nil, fmt.Errorf("nil calendar data")
+	}
+	var master *ical.Component
+	for _, child := range cal.Children {
+		if child.Name != ical.CompEvent {
+			continue
+		}
+		prop := child.Props.Get(ical.PropUID)
+		if prop == nil || prop.Value != uid || child.Props.Get(ical.PropRecurrenceID) != nil {
+			continue
+		}
+		if master != nil {
+			return nil, fmt.Errorf("multiple series masters for %s", uid)
+		}
+		master = child
+	}
+	if master == nil {
+		return nil, fmt.Errorf("series master not found: %s", uid)
+	}
+	return master, nil
+}
+
+func parseEventComponent(child *ical.Component) Event {
+	event := Event{}
+	if prop := child.Props.Get(ical.PropUID); prop != nil {
+		event.UID = prop.Value
+	}
+	if prop := child.Props.Get(ical.PropSummary); prop != nil {
+		event.Summary = prop.Value
+	}
+	if prop := child.Props.Get(ical.PropDescription); prop != nil {
+		event.Description = prop.Value
+	}
+	if prop := child.Props.Get(ical.PropLocation); prop != nil {
+		event.Location = prop.Value
+	}
+	if prop := child.Props.Get(ical.PropOrganizer); prop != nil {
+		event.Organizer = strings.TrimPrefix(prop.Value, "mailto:")
+	}
+	if prop := child.Props.Get(ical.PropStatus); prop != nil {
+		event.Status = prop.Value
+	}
+	if prop := child.Props.Get(ical.PropURL); prop != nil {
+		event.URL = prop.Value
+	}
+	if prop := child.Props.Get(ical.PropDateTimeStart); prop != nil {
+		t, err := prop.DateTime(time.Local)
+		if err == nil {
+			event.Start = t
+		}
+		if prop.Params.Get(ical.ParamValue) == "DATE" {
+			event.AllDay = true
+		}
+	}
+	if prop := child.Props.Get(ical.PropDateTimeEnd); prop != nil {
+		t, err := prop.DateTime(time.Local)
+		if err == nil {
+			event.End = t
+		}
+	} else if prop := child.Props.Get(ical.PropDuration); prop != nil {
+		dur, err := prop.Duration()
+		if err == nil && !event.Start.IsZero() {
+			event.End = event.Start.Add(dur)
+		}
+	}
+	for _, prop := range child.Props[ical.PropAttendee] {
+		event.Attendees = append(event.Attendees, strings.TrimPrefix(prop.Value, "mailto:"))
+	}
+	for _, component := range child.Children {
+		if component.Name == ical.CompAlarm {
+			event.alarms = append(event.alarms, component)
+		}
+	}
+	return event
+}
+
+func propText(prop *ical.Prop) string {
+	if prop == nil {
+		return ""
+	}
+	return prop.Value
+}
+
+func setTextIfChanged(comp *ical.Component, name, value string) bool {
+	if propText(comp.Props.Get(name)) == value {
+		return false
+	}
+	if value == "" {
+		comp.Props.Del(name)
+		return true
+	}
+	comp.Props.SetText(name, value)
+	return true
+}
+
+func setComponentTime(comp *ical.Component, name string, value time.Time, allDay bool) {
+	prop := comp.Props.Get(name)
+	if prop == nil {
+		prop = ical.NewProp(name)
+	}
+	if allDay {
+		prop.SetDate(value)
+		comp.Props.Set(prop)
+		return
+	}
+	if tzid := prop.Params.Get(ical.PropTimezoneID); tzid != "" {
+		if loc, err := time.LoadLocation(tzid); err == nil {
+			prop.SetDateTime(value.In(loc))
+			comp.Props.Set(prop)
+			return
+		}
+	}
+	prop.SetDateTime(value)
+	comp.Props.Set(prop)
+}
+
+// patchSeriesMaster writes only fields named by the command mask.
+// Unrequested timestamps and DURATION stay as stored, even when parsing them failed.
+func patchSeriesMaster(event *Event, changes EventChanges) bool {
+	master := event.master
+	changed := false
+	if changes.Summary != nil {
+		changed = setTextIfChanged(master, ical.PropSummary, *changes.Summary) || changed
+	}
+	if changes.Description != nil {
+		changed = setTextIfChanged(master, ical.PropDescription, *changes.Description) || changed
+	}
+	if changes.Location != nil {
+		changed = setTextIfChanged(master, ical.PropLocation, *changes.Location) || changed
+	}
+	allDay := event.AllDay
+	if changes.AllDay != nil {
+		allDay = *changes.AllDay
+	}
+	if changes.Start != nil {
+		setComponentTime(master, ical.PropDateTimeStart, *changes.Start, allDay)
+		changed = true
+	}
+	if changes.End != nil {
+		setComponentTime(master, ical.PropDateTimeEnd, *changes.End, allDay)
+		if master.Props.Get(ical.PropDuration) != nil {
+			master.Props.Del(ical.PropDuration)
+		}
+		changed = true
+	}
+	if changed {
+		stamp := ical.NewProp(ical.PropDateTimeStamp)
+		stamp.SetDateTime(time.Now().UTC())
+		master.Props.Set(stamp)
+	}
+	return changed
+}
+
 // parseICalEvents retains every VEVENT, including server-expanded occurrences.
 func parseICalEvents(cal *ical.Calendar) ([]Event, error) {
 	if cal == nil {
@@ -434,82 +637,7 @@ func parseICalEvents(cal *ical.Calendar) ([]Event, error) {
 		if child.Name != ical.CompEvent {
 			continue
 		}
-
-		event := &Event{}
-
-		// UID
-		if prop := child.Props.Get(ical.PropUID); prop != nil {
-			event.UID = prop.Value
-		}
-
-		// Summary
-		if prop := child.Props.Get(ical.PropSummary); prop != nil {
-			event.Summary = prop.Value
-		}
-
-		// Description
-		if prop := child.Props.Get(ical.PropDescription); prop != nil {
-			event.Description = prop.Value
-		}
-
-		// Location
-		if prop := child.Props.Get(ical.PropLocation); prop != nil {
-			event.Location = prop.Value
-		}
-
-		// Organizer
-		if prop := child.Props.Get(ical.PropOrganizer); prop != nil {
-			event.Organizer = strings.TrimPrefix(prop.Value, "mailto:")
-		}
-
-		// Status
-		if prop := child.Props.Get(ical.PropStatus); prop != nil {
-			event.Status = prop.Value
-		}
-
-		// URL
-		if prop := child.Props.Get(ical.PropURL); prop != nil {
-			event.URL = prop.Value
-		}
-
-		// Start time
-		if prop := child.Props.Get(ical.PropDateTimeStart); prop != nil {
-			t, err := prop.DateTime(time.Local)
-			if err == nil {
-				event.Start = t
-			}
-			// Check for all-day event (VALUE=DATE)
-			if param := prop.Params.Get(ical.ParamValue); param == "DATE" {
-				event.AllDay = true
-			}
-		}
-
-		// End time
-		if prop := child.Props.Get(ical.PropDateTimeEnd); prop != nil {
-			t, err := prop.DateTime(time.Local)
-			if err == nil {
-				event.End = t
-			}
-		} else if prop := child.Props.Get(ical.PropDuration); prop != nil {
-			// Handle DURATION property instead of DTEND
-			dur, err := prop.Duration()
-			if err == nil && !event.Start.IsZero() {
-				event.End = event.Start.Add(dur)
-			}
-		}
-
-		// Attendees
-		for _, prop := range child.Props[ical.PropAttendee] {
-			attendee := strings.TrimPrefix(prop.Value, "mailto:")
-			event.Attendees = append(event.Attendees, attendee)
-		}
-
-		for _, component := range child.Children {
-			if component.Name == ical.CompAlarm {
-				event.alarms = append(event.alarms, component)
-			}
-		}
-		events = append(events, *event)
+		events = append(events, parseEventComponent(child))
 	}
 
 	if len(events) == 0 {

@@ -174,6 +174,7 @@ sog cal create "All Day" --start "2025-01-15"  # All-day event
 
 sog cal get <uid>
 sog cal update <uid> --title "New Title" --location "Zoom"
+# An update by UID edits the series master and keeps the recurrence rule, exceptions, alarms, time zone, and unrelated data.
 sog cal delete <uid>
 
 sog cal calendars                    # List calendars

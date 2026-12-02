@@ -210,7 +210,7 @@ type CalCreateCmd struct {
 	Description          string   `help:"Event description"`
 	Calendar             string   `help:"Calendar path (default: primary)"`
 	Attendees            []string `help:"Attendee email addresses"`
-	EmailReminderMinutes *int     `help:"Email the selected account this many minutes before the event (server support required)"`
+	EmailReminderMinutes *int     `help:"Email the selected account this many minutes before the event (e.g., --email-reminder-minutes=5; server support required)"`
 }
 
 // Run executes the cal create command.
@@ -306,33 +306,33 @@ func (c *CalUpdateCmd) Run(root *Root) error {
 		return fmt.Errorf("failed to get event: %w", err)
 	}
 
-	// Apply updates
+	var changes caldav.EventChanges
 	if c.Title != "" {
-		event.Summary = c.Title
+		changes.Summary = &c.Title
 	}
 	if c.Start != "" {
 		start, allDay, err := parseDateTime(c.Start)
 		if err != nil {
 			return fmt.Errorf("invalid --start: %w", err)
 		}
-		event.Start = start
-		event.AllDay = allDay
+		changes.Start = &start
+		changes.AllDay = &allDay
 	}
 	if c.End != "" {
 		end, _, err := parseDateTime(c.End)
 		if err != nil {
 			return fmt.Errorf("invalid --end: %w", err)
 		}
-		event.End = end
+		changes.End = &end
 	}
 	if c.Location != "" {
-		event.Location = c.Location
+		changes.Location = &c.Location
 	}
 	if c.Description != "" {
-		event.Description = c.Description
+		changes.Description = &c.Description
 	}
 
-	if err := client.UpdateEvent(ctx, calPath, event); err != nil {
+	if err := client.UpdateEvent(ctx, calPath, event, changes); err != nil {
 		return fmt.Errorf("failed to update event: %w", err)
 	}
 
